@@ -10,7 +10,7 @@ class Jitter(nn.Module):
 
     def forward(self, x):
         if self.training:
-            x += torch.randn_like(x) * self.scale
+            return x + torch.randn_like(x) * self.scale
         return x
 
 
@@ -35,7 +35,7 @@ class Shuffle(nn.Module):
     def forward(self, x):
         if self.training and torch.rand(1) < self.prob:
             B, C, T = x.shape
-            perm = torch.randperm(C)
+            perm = torch.randperm(C, device=x.device)
             return x[:, perm, :]
         return x
 
@@ -50,9 +50,30 @@ class TemporalMask(nn.Module):
         if self.training:
             B, C, T = x.shape
             num_mask = int(T * self.ratio)
-            mask_indices = torch.randperm(T)[:num_mask]
-            x[:, :, mask_indices] = 0
+            indices = torch.randperm(T, device=x.device)[:num_mask]
+            return x.index_fill(-1, indices, 0)
         return x
+
+
+class PatchMask(nn.Module):
+    """Mask whole time patches independently for each example, across all electrodes."""
+
+    def __init__(self, ratio=0.2):
+        super().__init__()
+        if not 0 <= ratio <= 1:
+            raise ValueError(f"Patch mask probability must be in [0, 1], got {ratio}")
+        self.ratio = ratio
+
+    def forward(self, x, patch_len=32):
+        if not self.training or self.ratio == 0:
+            return x
+        if patch_len <= 0:
+            raise ValueError(f"Patch length must be positive, got {patch_len}")
+        length = x.size(-1)
+        num_patches = (length + patch_len - 1) // patch_len
+        mask = torch.rand(x.size(0), 1, num_patches, device=x.device) < self.ratio
+        patch_ids = torch.arange(length, device=x.device) // patch_len
+        return x.masked_fill(mask[..., patch_ids], 0)
 
 
 class ChannelMask(nn.Module):
@@ -65,8 +86,8 @@ class ChannelMask(nn.Module):
         if self.training:
             B, C, T = x.shape
             num_mask = int(C * self.ratio)
-            mask_indices = torch.randperm(C)[:num_mask]
-            x[:, mask_indices, :] = 0
+            indices = torch.randperm(C, device=x.device)[:num_mask]
+            return x.index_fill(1, indices, 0)
         return x
 
 
@@ -90,35 +111,17 @@ class FrequencyMask(nn.Module):
 
 
 def get_augmentation(augmentation):
-    if augmentation.startswith("jitter"):
-        if len(augmentation) == 6:
-            return Jitter()
-        return Jitter(float(augmentation[6:]))
-    elif augmentation.startswith("drop"):
-        if len(augmentation) == 4:
-            return nn.Dropout(0.1)
-        return nn.Dropout(float(augmentation[4:]))
-    elif augmentation.startswith("flip"):
-        if len(augmentation) == 4:
-            return Flip()
-        return Flip(float(augmentation[4:]))
-    elif augmentation.startswith("shuffle"):
-        if len(augmentation) == 7:
-            return Shuffle()
-        return Shuffle(float(augmentation[7:]))
-    elif augmentation.startswith("frequency"):
-        if len(augmentation) == 9:
-            return FrequencyMask()
-        return FrequencyMask(float(augmentation[9:]))
-    elif augmentation.startswith("mask"):
-        if len(augmentation) == 4:
-            return TemporalMask()
-        return TemporalMask(float(augmentation[4:]))
-    elif augmentation.startswith("channel"):
-        if len(augmentation) == 7:
-            return ChannelMask()
-        return ChannelMask(float(augmentation[7:]))
-    elif augmentation == "none":
+    name = augmentation.strip()
+    if name == "none":
         return nn.Identity()
-    else:
-        raise ValueError(f"Unknown augmentation {augmentation}")
+    kinds = {
+        "jitter": Jitter, "flip": Flip, "shuffle": Shuffle, "frequency": FrequencyMask,
+        "mask": TemporalMask, "patch": PatchMask, "channel": ChannelMask, "drop": nn.Dropout,
+    }
+    for prefix, layer in kinds.items():
+        if name.startswith(prefix):
+            value = name[len(prefix):]
+            if value:
+                return layer(float(value))
+            return nn.Dropout(0.1) if prefix == "drop" else layer()
+    raise ValueError(f"Unknown augmentation {augmentation!r}")

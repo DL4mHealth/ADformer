@@ -1,110 +1,52 @@
+"""ADformer classifier using the last token of each temporal and spatial scale."""
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
+
 from layers.ADformer_EncDec import Encoder, EncoderLayer
-from layers.SelfAttention_Family import ADformerLayer
 from layers.Embed import TokenChannelEmbedding
-import numpy as np
+from layers.SelfAttention_Family import ADformerLayer
 
 
 class Model(nn.Module):
-    """
-    Model class
-    """
-
     def __init__(self, configs):
-        super(Model, self).__init__()
+        super().__init__()
         self.task_name = configs.task_name
         self.seq_len = configs.seq_len
-        self.output_attention = configs.output_attention
         self.enc_in = configs.enc_in
-        # Embedding
-        if configs.no_temporal_block and configs.no_spatial_block:
-            raise ValueError("At least one of the two blocks should be True")
-        if configs.no_temporal_block:
-            patch_len_list = []
-        else:
-            patch_len_list = list(map(int, configs.patch_len_list.split(",")))
-        if configs.no_spatial_block:
-            up_dim_list = []
-        else:
-            up_dim_list = list(map(int, configs.up_dim_list.split(",")))
-        stride_list = patch_len_list
-        seq_len = configs.seq_len
-        patch_num_list = [
-            int((seq_len - patch_len) / stride + 2)
-            for patch_len, stride in zip(patch_len_list, stride_list)
-        ]
-        augmentations = configs.augmentations.split(",")
-        # augmentations are necessary for contrastive pretraining
-        if augmentations == ["none"] and "pretrain" in self.task_name:
-            augmentations = ["flip", "frequency", "jitter", "mask", "channel", "drop"]
-
+        self.output_attention = configs.output_attention
+        patch_lengths = [] if configs.no_temporal_block else list(map(int, configs.patch_len_list.split(",")))
+        channel_dims = [] if configs.no_spatial_block else list(map(int, configs.up_dim_list.split(",")))
+        if not (patch_lengths or channel_dims):
+            raise ValueError("Enable at least one ADformer branch.")
         self.enc_embedding = TokenChannelEmbedding(
-            configs.enc_in,
-            configs.seq_len,
-            configs.d_model,
-            patch_len_list,
-            up_dim_list,
-            stride_list,
-            configs.dropout,
-            augmentations,
+            self.enc_in, self.seq_len, configs.d_model, patch_lengths, channel_dims,
+            patch_lengths, configs.dropout, configs.augmentations.split(","),
+            positional_embedding=getattr(configs, "positional_embedding", "fixed"),
+            channel_embedding=getattr(configs, "channel_embedding", "learnable"),
+            spatial_patch_len=getattr(configs, "patch_len", 32),
         )
-        # Encoder
         self.encoder = Encoder(
             [
                 EncoderLayer(
                     ADformerLayer(
-                        len(patch_len_list),
-                        len(up_dim_list),
-                        configs.d_model,
-                        configs.n_heads,
-                        configs.dropout,
-                        configs.output_attention,
-                        configs.no_inter_attn,
+                        len(patch_lengths), len(channel_dims), configs.d_model, configs.n_heads,
+                        configs.dropout, configs.output_attention, configs.no_inter_attn,
                     ),
-                    configs.d_model,
-                    configs.d_ff,
-                    dropout=configs.dropout,
-                    activation=configs.activation,
+                    configs.d_model, configs.d_ff, dropout=configs.dropout,
+                    activation=getattr(configs, "activation", "gelu"),
                 )
-                for l in range(configs.e_layers)
+                for _ in range(configs.e_layers)
             ],
-            norm_layer=torch.nn.LayerNorm(configs.d_model),
         )
-        # Decoder
-        self.act = F.gelu
+        self.act = nn.GELU()
         self.dropout = nn.Dropout(configs.dropout)
-        if self.task_name == "supervised":
-            # use for final classification
-            self.classifier = nn.Linear(
-                configs.d_model * len(patch_num_list) +
-                configs.d_model * len(up_dim_list),
-                configs.num_class,
-            )
+        self.classifier = nn.Linear(configs.d_model * (len(patch_lengths) + len(channel_dims)), configs.num_class)
 
-    def supervised(self, x_enc, x_mark_enc):
-        # Embedding
-        enc_out_t, enc_out_c = self.enc_embedding(x_enc)
-        enc_out_t, enc_out_c, attns_t, attns_c = self.encoder(enc_out_t, enc_out_c, attn_mask=None)
-        if enc_out_t is None:
-            enc_out = enc_out_c
-        elif enc_out_c is None:
-            enc_out = enc_out_t
-        else:
-            enc_out = enc_out_t + enc_out_c
-        enc_out = torch.cat([x[:, -1, :].unsqueeze(1) for x in enc_out], dim=1)
+    def supervised(self, x_enc, x_mark_enc=None):
+        temporal, spatial = self.enc_embedding(x_enc)
+        temporal, spatial, _, _ = self.encoder(temporal, spatial)
+        routers = torch.cat((temporal or []) + (spatial or []), dim=1)
+        return self.classifier(self.dropout(self.act(routers)).flatten(1))
 
-        # Output
-        output = self.act(enc_out)
-        output = self.dropout(output)
-        output = output.reshape(output.shape[0], -1)  # (batch_size, seq_length * d_model)
-        output = self.classifier(output)  # (batch_size, num_classes)
-        return output
-
-    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
-        if self.task_name == "supervised":
-            output = self.supervised(x_enc, x_mark_enc)
-            return output
-        else:
-            raise ValueError("Task name not recognized or not implemented within the LEAD model")
+    def forward(self, x_enc, x_mark_enc=None, x_dec=None, x_mark_dec=None, mask=None):
+        return self.supervised(x_enc, x_mark_enc)

@@ -1,15 +1,16 @@
-#!/bin/bash
-
-# Run scripts sequentially
+#!/usr/bin/env bash
+set -e
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
 
 # Patch Length Study
-bash scripts/ADformer/supervised/ADformer/Ablation/Patch-Length-Study/S-1.sh
+bash -e scripts/ADformer/supervised/ADformer/Additional/Patch-Length-Study/S-1.sh
 
 # Channel Number Study
-bash scripts/ADformer/supervised/ADformer/Ablation/Channel-Number-Study/S-1.sh
+bash -e scripts/ADformer/supervised/ADformer/Additional/Channel-Number-Study/S-1.sh
 
 # Overlap Study
-bash scripts/ADformer/supervised/ADformer/Ablation/Overlap-Study/S-1.sh
+bash -e scripts/ADformer/supervised/ADformer/Additional/Overlap-Study/S-1.sh
 
 # Length Study
-bash scripts/ADformer/supervised/ADformer/Ablation/Length-Study/S-1.sh
+bash -e scripts/ADformer/supervised/ADformer/Additional/Length-Study/S-1.sh

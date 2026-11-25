@@ -3,123 +3,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class Inception_Block_V1(nn.Module):  # handle different spatial sizes
-    def __init__(self, in_channels, out_channels, num_kernels=6, init_weight=True):
-        super(Inception_Block_V1, self).__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.num_kernels = num_kernels
-        kernels = []
-        for i in range(self.num_kernels):
-            kernels.append(nn.Conv2d(in_channels, out_channels, kernel_size=2 * i + 1, padding=i))
-        self.kernels = nn.ModuleList(kernels)  # register kernels by ModuleList
-        if init_weight:
-            self._initialize_weights()
-
-    def _initialize_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-
-    def forward(self, x):
-        res_list = []
-        for i in range(self.num_kernels):
-            res_list.append(self.kernels[i](x))
-        res = torch.stack(res_list, dim=-1).mean(-1)
-        return res
-
-
-class Inception_Block_V2(nn.Module):
-    def __init__(self, in_channels, out_channels, num_kernels=6, init_weight=True):
-        super(Inception_Block_V2, self).__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        self.num_kernels = num_kernels
-        kernels = []
-        for i in range(self.num_kernels // 2):
-            kernels.append(nn.Conv2d(in_channels, out_channels, kernel_size=[1, 2 * i + 3], padding=[0, i + 1]))
-            kernels.append(nn.Conv2d(in_channels, out_channels, kernel_size=[2 * i + 3, 1], padding=[i + 1, 0]))
-        kernels.append(nn.Conv2d(in_channels, out_channels, kernel_size=1))
-        self.kernels = nn.ModuleList(kernels)
-        if init_weight:
-            self._initialize_weights()
-
-    def _initialize_weights(self):
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-
-    def forward(self, x):
-        res_list = []
-        for i in range(self.num_kernels + 1):
-            res_list.append(self.kernels[i](x))
-        res = torch.stack(res_list, dim=-1).mean(-1)
-        return res
-
-
-class CausalConv(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size, dilation=1, groups=1):
-        super().__init__()
-        # Compute the padding size required for causality
-        self.padding = (kernel_size - 1) * dilation
-        self.conv = nn.Conv1d(
-            in_channels, out_channels, kernel_size,
-            padding=0,
-            dilation=dilation,
-            groups=groups
-        )
-
-    def forward(self, x):
-        # only left-side padding is required
-        x = F.pad(x, (self.padding, 0))
-        # Perform the convolution
-        out = self.conv(x)
-        return out
-
-
-class DilatedConvBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size, dilation, final=False):
-        super().__init__()
-        self.conv1 = CausalConv(in_channels, out_channels, kernel_size, dilation=dilation)
-        self.conv2 = CausalConv(out_channels, out_channels, kernel_size, dilation=dilation)
-        self.projector = nn.Conv1d(in_channels, out_channels, 1) if in_channels != out_channels or final else None
-
-    def forward(self, x):
-        residual = x if self.projector is None else self.projector(x)
-        x = F.gelu(x)
-        x = self.conv1(x)
-        x = F.gelu(x)
-        x = self.conv2(x)
-        return x + residual
-
-
-class DilatedConvEncoder(nn.Module):
-    def __init__(self, in_channels, channels, kernel_size):
-        super().__init__()
-        self.net = nn.Sequential(*[
-            DilatedConvBlock(
-                channels[i - 1] if i > 0 else in_channels,
-                channels[i],
-                kernel_size=kernel_size,
-                dilation=2 ** i,
-                final=(i == len(channels) - 1)
-            )
-            for i in range(len(channels))
-        ])
-
-    def forward(self, x):
-        return self.net(x)
-
-
 class TemporalSpatialConv(nn.Module):
+    output_features = 32 * 4  # final pooling gives [batch, 32, 1, 4]
+
     def __init__(self, channels=64, dropout=0.5):
         super(TemporalSpatialConv, self).__init__()
 
-        self.conv1 = nn.Conv2d(1, 16, (1, 1), padding='valid', bias=False)  # Kernel size will be adjusted in forward
+        self.conv1 = nn.Conv2d(1, 16, (1, 1), padding='valid', bias=False)
         self.batchnorm1 = nn.BatchNorm2d(16, False)
 
         self.conv2 = nn.Conv2d(16, 32, (channels, 1), padding='valid', bias=False, groups=16)
@@ -136,11 +26,6 @@ class TemporalSpatialConv(nn.Module):
     def forward(self, x):
         # x shape: (batch_size, time_points, channels)
         x = x.unsqueeze(1)  # (batch_size, 1, time_points, channels)
-        time_points = x.shape[2]
-
-        # Adjust first conv kernel size
-        self.conv1.kernel_size = (1, time_points)
-
         x = self.conv1(x)
         x = self.batchnorm1(x)
         x = F.elu(x)

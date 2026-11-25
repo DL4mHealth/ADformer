@@ -1,37 +1,22 @@
-import copy
 import math
 import random
 import torch
 import torch.nn as nn
-import numpy as np
-import torch.nn.functional as F
-from einops import rearrange, repeat
-from torch.nn.utils import weight_norm
 
-from layers.Augmentation import get_augmentation
-from data_provider.uea import bandpass_filter_func
-
-
-# 2-d relative coordinates for 19 channels. We define position from left to right, top to bottom.
-# Note that channels T3, T4, T5, T6 in old system are the same channels as T7, T8, P7, P8 in new system.
-# 'Fp1', 'Fp2', 'F7', 'F3', 'Fz', 'F4', 'F8', 'T3/T7', 'C3', 'Cz', 'C4', 'T4/T8',
-# 'T5/P7', 'P3', 'Pz', 'P4', 'T6/P8', 'O1', 'O2'
-
-CHANNEL_RELATIVE_COORDINATES = {
-    "Fp1": (2, 1), "Fp2": (4, 1),
-    "F7": (1, 2), "F3": (2, 2), "Fz": (3, 2), "F4": (4, 2), "F8": (5, 2),
-    "T3": (1, 3), "C3": (2, 3), "Cz": (3, 3), "C4": (4, 3), "T4": (5, 3),
-    "T5": (1, 4), "P3": (2, 4), "Pz": (3, 4), "P4": (4, 4), "T6": (5, 4),
-    "O1": (2, 5), "O2": (4, 5),
-}
+from layers.Augmentation import PatchMask, get_augmentation
 
 
 class PositionalEmbedding(nn.Module):
-    def __init__(self, d_model, max_len=5000):
-        super(PositionalEmbedding, self).__init__()
+    def __init__(self, d_model, max_len=5000, mode="fixed"):
+        super().__init__()
+        if mode == "learnable":
+            self.pe = nn.Parameter(torch.empty(1, max_len, d_model))
+            nn.init.normal_(self.pe, std=0.02)
+            return
+        if mode != "fixed":
+            raise ValueError(f"Embedding mode must be 'fixed' or 'learnable', got {mode!r}")
         # Compute the positional encodings once in log space.
         pe = torch.zeros(max_len, d_model).float()
-        pe.require_grad = False
 
         position = torch.arange(0, max_len).float().unsqueeze(1)
         div_term = (
@@ -39,7 +24,7 @@ class PositionalEmbedding(nn.Module):
         ).exp()
 
         pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term[:d_model // 2])
 
         pe = pe.unsqueeze(0)
         self.register_buffer("pe", pe)
@@ -48,42 +33,14 @@ class PositionalEmbedding(nn.Module):
         return self.pe[:, : x.size(1)]
 
 
-class ChannelPositionalEmbedding(nn.Module):
-    def __init__(self, d_model, max_len=5000):
-        super(ChannelPositionalEmbedding, self).__init__()
-        if (d_model // 2) % 2 != 0:
-            raise ValueError("d_model must be an even number for 2-D channel positional embedding.")
-        # Compute the positional encodings once in log space.
-        pe = torch.zeros(max_len, (d_model // 2)).float()
-        pe.require_grad = False
-
-        position = torch.arange(0, max_len).float().unsqueeze(1)
-        div_term = (
-            torch.arange(0, (d_model // 2), 2).float() * -(math.log(10000.0) / (d_model // 2))
-        ).exp()
-
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-
-        pe = pe.unsqueeze(0)
-        self.register_buffer("pe", pe)
-
-    def forward(self, x):
-        coordinates = torch.tensor(list(CHANNEL_RELATIVE_COORDINATES.values())).to(x.device)
-        x_axis = self.pe[:, coordinates[:, 0].long()]
-        y_axis = self.pe[:, coordinates[:, 1].long()]
-        return torch.cat([x_axis, y_axis], dim=-1)
-
-
 class TokenEmbedding(nn.Module):  # (batch_size, seq_len, enc_in)
     def __init__(self, c_in, d_model):
         super(TokenEmbedding, self).__init__()
-        padding = 1 if torch.__version__ >= "1.5.0" else 2
         self.tokenConv = nn.Conv1d(
             in_channels=c_in,
             out_channels=d_model,
             kernel_size=3,
-            padding=padding,
+            padding=1,
             padding_mode="circular",
             bias=False,
         )
@@ -103,7 +60,6 @@ class FixedEmbedding(nn.Module):
         super(FixedEmbedding, self).__init__()
 
         w = torch.zeros(c_in, d_model).float()
-        w.require_grad = False
 
         position = torch.arange(0, c_in).float().unsqueeze(1)
         div_term = (
@@ -111,7 +67,7 @@ class FixedEmbedding(nn.Module):
         ).exp()
 
         w[:, 0::2] = torch.sin(position * div_term)
-        w[:, 1::2] = torch.cos(position * div_term)
+        w[:, 1::2] = torch.cos(position * div_term[:d_model // 2])
 
         self.emb = nn.Embedding(c_in, d_model)
         self.emb.weight = nn.Parameter(w, requires_grad=False)
@@ -188,72 +144,6 @@ class DataEmbedding(nn.Module):
         return self.dropout(x)
 
 
-class DataEmbedding_inverted(nn.Module):
-    def __init__(self, c_in, d_model, embed_type="fixed", freq="h", dropout=0.1):
-        super(DataEmbedding_inverted, self).__init__()
-        self.value_embedding = nn.Linear(c_in, d_model)  # c_in is seq_length here
-        self.dropout = nn.Dropout(p=dropout)
-
-    def forward(self, x, x_mark):
-        x = x.permute(0, 2, 1)  # (batch_size, enc_in, seq_length)
-        # x: [Batch Variate Time]
-        if x_mark is None:
-            x = self.value_embedding(x)  # (batch_size, enc_in, d_model)
-        else:
-            x = self.value_embedding(torch.cat([x, x_mark.permute(0, 2, 1)], 1))
-        # x: [Batch Variate d_model]
-        return self.dropout(x)
-
-
-class DataEmbedding_wo_pos(nn.Module):
-    def __init__(self, c_in, d_model, embed_type="fixed", freq="h", dropout=0.1):
-        super(DataEmbedding_wo_pos, self).__init__()
-
-        self.value_embedding = TokenEmbedding(c_in=c_in, d_model=d_model)
-        self.position_embedding = PositionalEmbedding(d_model=d_model)
-        self.temporal_embedding = (
-            TemporalEmbedding(d_model=d_model, embed_type=embed_type, freq=freq)
-            if embed_type != "timeF"
-            else TimeFeatureEmbedding(d_model=d_model, embed_type=embed_type, freq=freq)
-        )
-        self.dropout = nn.Dropout(p=dropout)
-
-    def forward(self, x, x_mark):
-        if x_mark is None:
-            x = self.value_embedding(x)
-        else:
-            x = self.value_embedding(x) + self.temporal_embedding(x_mark)
-        return self.dropout(x)
-
-
-class PatchEmbedding(nn.Module):
-    def __init__(self, d_model, patch_len, stride, padding, dropout):
-        super(PatchEmbedding, self).__init__()
-        # Patching
-        self.patch_len = patch_len
-        self.stride = stride
-        self.padding_patch_layer = nn.ReplicationPad1d((0, padding))
-
-        # Backbone, Input encoding: projection of feature vectors onto a d-dim vector space
-        self.value_embedding = nn.Linear(patch_len, d_model, bias=False)
-
-        # Positional embedding
-        self.position_embedding = PositionalEmbedding(d_model)
-
-        # Residual dropout
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x):
-        # do patching
-        n_vars = x.shape[1]
-        x = self.padding_patch_layer(x)
-        x = x.unfold(dimension=-1, size=self.patch_len, step=self.stride)
-        x = torch.reshape(x, (x.shape[0] * x.shape[1], x.shape[2], x.shape[3]))
-        # Input encoding
-        x = self.value_embedding(x) + self.position_embedding(x)
-        return self.dropout(x), n_vars
-
-
 class ShallowNetEmbedding(nn.Module):
     def __init__(self, c_in, d_model, dropout):
         super().__init__()
@@ -276,8 +166,7 @@ class ShallowNetEmbedding(nn.Module):
         x = self.shallow_net(x)
         x = self.projection(x)
         # Rearrange the output to match the Transformer input format (B, patch_num, d_model)
-        x = rearrange(x, 'b d h w -> b (h w) d')
-        return x
+        return x.flatten(2).transpose(1, 2)
 
 
 class CrossChannelTokenEmbedding(nn.Module):  # (batch_size, 1, enc_in, seq_len)
@@ -308,13 +197,12 @@ class CrossChannelTokenEmbedding(nn.Module):  # (batch_size, 1, enc_in, seq_len)
 class UpDimensionChannelEmbedding(nn.Module):  # B x C x T
     def __init__(self, c_in, t_in, u_dim, d_model):
         super().__init__()
-        padding = 1 if torch.__version__ >= "1.5.0" else 2
         self.u_dim = u_dim
         self.tokenConv = nn.Conv1d(
             in_channels=c_in,
             out_channels=u_dim,
             kernel_size=3,
-            padding=padding,
+            padding=1,
             bias=False,
         )
         self.fc = nn.Linear(t_in, d_model)
@@ -340,133 +228,64 @@ class TokenChannelEmbedding(nn.Module):
         up_dim_list,
         stride_list,
         dropout,
-        augmentation=["none"],
+        augmentation=("none",),
+        positional_embedding="fixed",
+        channel_embedding="learnable",
+        spatial_patch_len=32,
     ):
         super().__init__()
         self.patch_len_list = patch_len_list
-        self.up_dim_list = up_dim_list
-        self.stride_list = stride_list
-        self.enc_in = enc_in
-        self.paddings = [nn.ReplicationPad1d((0, stride)) for stride in stride_list]
+        self.spatial_patch_len = spatial_patch_len
+        self.paddings = nn.ModuleList(nn.ReplicationPad1d((0, stride)) for stride in stride_list)
 
-        linear_layers_t = [
-            CrossChannelTokenEmbedding(
-                c_in=enc_in,
-                l_patch=patch_len,
-                d_model=d_model,
-            )
-            for patch_len in patch_len_list
-        ]
-        linear_layers_c = [
-            UpDimensionChannelEmbedding(
-                c_in=enc_in,
-                t_in=seq_len,
-                u_dim=u_dim,
-                d_model=d_model,
-            )  # c_in is seq_length here
-            for u_dim in up_dim_list
-        ]
-        self.value_embeddings_t = nn.ModuleList(linear_layers_t)
-        self.value_embeddings_c = nn.ModuleList(linear_layers_c)
-        self.position_embedding_t = PositionalEmbedding(d_model=d_model)
-        self.position_embedding_c = PositionalEmbedding(d_model=seq_len)
-        self.dropout = nn.Dropout(dropout)
-        self.augmentation = nn.ModuleList(
-            [get_augmentation(aug) for aug in augmentation]
+        self.value_embeddings_t = nn.ModuleList(
+            CrossChannelTokenEmbedding(enc_in, patch_len, d_model, stride)
+            for patch_len, stride in zip(patch_len_list, stride_list)
         )
+        self.value_embeddings_c = nn.ModuleList(
+            UpDimensionChannelEmbedding(enc_in, seq_len, u_dim, d_model)
+            for u_dim in up_dim_list
+        )
+        if patch_len_list:
+            max_tokens = max(
+                (seq_len + stride - patch_len) // stride + 1
+                for patch_len, stride in zip(patch_len_list, stride_list)
+            )
+            self.position_embedding_t = PositionalEmbedding(d_model, max_tokens, positional_embedding)
+        if up_dim_list:
+            self.position_embedding_c = PositionalEmbedding(seq_len, enc_in, channel_embedding)
+        self.augmentation = nn.ModuleList(get_augmentation(aug) for aug in augmentation)
 
         self.learnable_embeddings_t = nn.ParameterList(
-            [nn.Parameter(torch.randn(1, d_model)) for _ in self.patch_len_list]
+            [nn.Parameter(torch.randn(1, d_model)) for _ in patch_len_list]
         )
         self.learnable_embeddings_c = nn.ParameterList(
-            [nn.Parameter(torch.randn(1, d_model)) for _ in self.up_dim_list]
+            [nn.Parameter(torch.randn(1, d_model)) for _ in up_dim_list]
         )
 
-    def forward(self, x):  # (batch_size, seq_len, enc_in)
-        x = x.permute(0, 2, 1)  # (batch_size, enc_in, seq_len)
+    def _augment(self, x, patch_len):
+        if not self.training:
+            return x
+        transform = random.choice(self.augmentation)
+        if isinstance(transform, PatchMask):
+            return transform(x, patch_len)
+        return transform(x)
 
-        x_list_t = []
-        x_list_c = []
-        for padding, value_embedding_t in zip(self.paddings, self.value_embeddings_t):
-            x_copy = x.clone()
-            # per granularity augmentation
-            aug_idx = random.randint(0, len(self.augmentation) - 1)
-            x_new_t = self.augmentation[aug_idx](x_copy)
-            # temporal dimension
-            x_new_t = padding(x_new_t).unsqueeze(1)  # (batch_size, 1, enc_in, seq_len+stride)
-            x_new_t = value_embedding_t(x_new_t)  # (batch_size, d_model, 1, patch_num)
-            x_new_t = x_new_t.squeeze(2).transpose(1, 2)  # (batch_size, patch_num, d_model)
-            x_list_t.append(x_new_t)
+    def forward(self, x):
+        channels = x.transpose(1, 2)  # [batch, channels, time]
+        temporal = []
+        for patch_len, padding, embedding, bias in zip(
+            self.patch_len_list, self.paddings, self.value_embeddings_t, self.learnable_embeddings_t
+        ):
+            patches = padding(self._augment(channels, patch_len)).unsqueeze(1)
+            tokens = embedding(patches).squeeze(2).transpose(1, 2)
+            temporal.append(tokens + bias + self.position_embedding_t(tokens))
 
-        for value_embedding_c in self.value_embeddings_c:
-            x_copy = x.clone()
-            # per granularity augmentation
-            aug_idx = random.randint(0, len(self.augmentation) - 1)
-            x_new_c = self.augmentation[aug_idx](x_copy)
-            # add positional embedding to tag each channel
-            x_new_c = x_new_c + self.position_embedding_c(x_new_c)
-            # channel dimension
-            x_new_c = value_embedding_c(x_new_c)  # (batch_size, enc_in, d_model)
-            x_list_c.append(x_new_c)
-
-        x_t = [
-            x + cxt + self.position_embedding_t(x)
-            for x, cxt in zip(x_list_t, self.learnable_embeddings_t)
-        ]  # (batch_size, patch_num_1, d_model), (batch_size, patch_num_2, d_model), ...
-        x_c = [
-            x + cxt
-            for x, cxt in zip(x_list_c, self.learnable_embeddings_c)
-        ]  # (batch_size, enc_in, d_model), (batch_size, enc_in, d_model), ...
-        return x_t, x_c
-
-
-class BIOTEmbedding(nn.Module):
-    def __init__(
-        self,
-        enc_in,
-        seq_len,
-        d_model,
-        patch_len,
-        stride,
-        augmentation=["none"],
-    ):
-        super().__init__()
-        # Patching
-        self.patch_len = patch_len
-        self.stride = stride
-        self.padding = nn.ReplicationPad1d((0, stride))
-
-        self.value_embedding = nn.Linear(patch_len, d_model, bias=False)
-        self.position_embedding = PositionalEmbedding(d_model)
-        self.channel_embedding = nn.Parameter(torch.randn(1, enc_in, seq_len) * 0.02)
-        patch_num = int((seq_len - patch_len) / stride + 2)
-        self.segment_embedding = nn.Parameter(torch.randn(1, patch_num * enc_in, d_model) * 0.02)
-
-        self.augmentation = nn.ModuleList(
-            [get_augmentation(aug) for aug in augmentation]
-        )
-
-        for m in self.modules():
-            if isinstance(m, nn.Conv1d):
-                nn.init.kaiming_normal_(
-                    m.weight, mode="fan_in", nonlinearity="leaky_relu"
-                )
-
-    def forward(self, x):  # (batch_size, seq_len, enc_in)
-        x = x.permute(0, 2, 1)  # (batch_size, enc_in, seq_len)
-        # do patching
-        batch_size, enc_in, _ = x.shape
-        aug_idx = random.randint(0, len(self.augmentation) - 1)
-        x = self.augmentation[aug_idx](x)
-        x = x + self.channel_embedding
-        x = self.padding(x)
-        x = x.unfold(dimension=-1, size=self.patch_len, step=self.stride)
-        x = rearrange(x, 'b e n l -> (b e) n l')  # (batch_size * enc_in, patch_num, patch_len)
-        # x = torch.reshape(x, (x.shape[0] * x.shape[1], x.shape[2], x.shape[3]))
-        # Input encoding
-        x = self.value_embedding(x) + self.position_embedding(x)  # (batch_size * enc_in, patch_num, d_model)
-        x = rearrange(x, '(b e) n d -> b (e n) d', e=enc_in)  # (batch_size, enc_in * patch_num, d_model)
-        return x + self.segment_embedding
+        spatial = []
+        for embedding, bias in zip(self.value_embeddings_c, self.learnable_embeddings_c):
+            values = self._augment(channels, self.spatial_patch_len) + self.position_embedding_c(channels)
+            spatial.append(embedding(values) + bias)
+        return temporal, spatial
 
 
 class MultiResolutionData(nn.Module):
@@ -495,12 +314,44 @@ class MultiResolutionData(nn.Module):
         return x_list
 
 
+class _SpectralLinear(nn.Module):
+    """Complex affine projection with real-valued parameters for DataParallel."""
+
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        # Match the original real Linear initialization with a zero imaginary part.
+        initial = nn.Linear(in_features, out_features)
+        self.weight = nn.Parameter(torch.view_as_real(initial.weight.detach().to(torch.complex64)))
+        self.bias = nn.Parameter(torch.view_as_real(initial.bias.detach().to(torch.complex64)))
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        for name in ("weight", "bias"):
+            key = prefix + name
+            saved = state_dict.get(key)
+            if isinstance(saved, torch.Tensor) and saved.is_complex():
+                state_dict[key] = torch.view_as_real(saved.resolve_conj())
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+
+    @staticmethod
+    def _complex(parts, dtype):
+        real, imag = parts.to(dtype).unbind(dim=-1)
+        # Coalesced replica views can have an odd storage offset.
+        return torch.complex(real, imag)
+
+    def forward(self, spectrum):
+        dtype = spectrum.real.dtype
+        return nn.functional.linear(spectrum, self._complex(self.weight, dtype),
+                                    self._complex(self.bias, dtype))
+
+
 class FrequencyEmbedding(nn.Module):
-    def __init__(self, d_model, res_len, augmentation=["none"]):
+    def __init__(self, d_model, res_len, augmentation=("none",)):
         super().__init__()
         self.d_model = d_model
         self.embeddings = nn.ModuleList([
-            nn.Linear(int(res/2)+1, int(self.d_model/2)+1).to(torch.cfloat)
+            _SpectralLinear(res // 2 + 1, d_model // 2 + 1)
             for res in res_len
         ])
 
@@ -515,8 +366,8 @@ class FrequencyEmbedding(nn.Module):
             out = self.embeddings[l](x)
             out = torch.fft.irfft(out, dim=-1, n=self.d_model)
 
-            aug_idx = random.randint(0, len(self.augmentation) - 1)
-            out = self.augmentation[aug_idx](out)
+            if self.training:
+                out = random.choice(self.augmentation)(out)
             x_out.append(out)
 
         return x_out

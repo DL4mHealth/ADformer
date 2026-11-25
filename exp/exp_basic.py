@@ -1,46 +1,34 @@
-import os
+from importlib import import_module
+from pathlib import Path
+
 import torch
-from models import ADformer, Transformer, Conformer, BIOT, MedGNN, EEGNet, EEGInception, ManualFeature
+from torch import nn
 
 
-class Exp_Basic(object):
+# Only import the selected backbone. Some baselines need optional dependencies.
+MODEL_MODULES = {
+    'ADformer', 'Medformer', 'Transformer', 'Conformer', 'BIOT', 'MedGNN',
+    'EEGNet', 'EEGInception', 'ManualFeature', 'ModernTCN',
+}
+
+
+class Exp_Basic:
     def __init__(self, args):
         self.args = args
-        self.model_dict = {
-            'ADformer': ADformer,
-            'Transformer': Transformer,
-            'Conformer': Conformer,
-            'BIOT': BIOT,
-            'MedGNN': MedGNN,
-            'EEGNet': EEGNet,
-            'EEGInception': EEGInception,
-            'ManualFeature': ManualFeature,
-        }
-        self.device = self._acquire_device()
+        self.device = torch.device(f'cuda:{args.gpu}' if args.use_gpu else 'cpu')
+        print(f'Using {self.device}')
         self.model = self._build_model().to(self.device)
+        if args.use_gpu and args.use_multi_gpu and len(args.device_ids) > 1:
+            self.model = nn.DataParallel(self.model, device_ids=args.device_ids)
 
     def _build_model(self):
-        raise NotImplementedError
+        name = self.args.model
+        if name == 'EEGConformer':
+            name = 'Conformer'
+        if name not in MODEL_MODULES:
+            raise ValueError(f'Unknown model {name!r}. Available models: {sorted(MODEL_MODULES)}')
+        return import_module(f'models.{name}').Model(self.args).float()
 
-    def _acquire_device(self):
-        if self.args.use_gpu:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(
-                self.args.gpu) if not self.args.use_multi_gpu else self.args.devices
-            device = torch.device('cuda:{}'.format(self.args.gpu))
-            print('Use GPU: cuda:{}'.format(self.args.gpu))
-        else:
-            device = torch.device('cpu')
-            print('Use CPU')
-        return device
-
-    def _get_data(self):
-        pass
-
-    def vali(self):
-        pass
-
-    def train(self):
-        pass
-
-    def test(self):
-        pass
+    def _experiment_dir(self, root):
+        args = self.args
+        return Path(root) / args.method / args.task_name / args.model / args.model_id

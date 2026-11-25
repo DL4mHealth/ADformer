@@ -75,8 +75,8 @@ class GraphLayer(nn.Module):
 
     def forward(self, x):
         B, _, _ = x.size()
-        nodevector_1 = self.nodevector_1.view(1, self.enc_in, self.nodedim).repeat(B, 1, 1)
-        nodevector_2 = self.nodevector_2.view(1, self.nodedim, self.enc_in).repeat(B, 1, 1)
+        nodevector_1 = self.nodevector_1.unsqueeze(0).expand(B, -1, -1)
+        nodevector_2 = self.nodevector_2.unsqueeze(0).expand(B, -1, -1)
 
         x_gate_1 = self.nodevec_gate1(torch.cat([x, nodevector_1], dim=-1))
         x_gate_2 = self.nodevec_gate2(torch.cat([x, nodevector_2.permute(0, 2, 1)], dim=-1))

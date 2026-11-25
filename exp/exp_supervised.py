@@ -1,460 +1,196 @@
-from copy import deepcopy
+from time import monotonic
+
+import numpy as np
+import torch
+from torch import nn, optim
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
+from torch.optim.swa_utils import AveragedModel
+
 from data_provider.data_factory import data_provider
 from exp.exp_basic import Exp_Basic
+from utils.metrics import average_dataset_metrics, calculate_subject_level_metrics, classification_metrics
 from utils.tools import EarlyStopping
-import torch
-import torch.nn as nn
-from torch import optim
-import os
-import time
-import warnings
-import numpy as np
-import random
-from typing import Dict, Tuple
-from sklearn.metrics import accuracy_score
-from sklearn.metrics import precision_score
-from sklearn.metrics import recall_score
-from sklearn.metrics import f1_score
-from sklearn.metrics import roc_auc_score
-from sklearn.metrics import average_precision_score
 
-from utils.tools import calculate_subject_level_metrics
 
-warnings.filterwarnings("ignore")
+def _format_metrics(metrics):
+    names = ('Accuracy', 'Precision', 'Sensitivity', 'Specificity', 'F1', 'AUROC', 'AUPRC')
+    return ', '.join(f'{name}: {metrics[name]:.5f}' if metrics[name] >= 0 else f'{name}: N/A'
+                     for name in names)
 
-ProtoDict = Dict[int, Tuple[torch.Tensor, int]]
+
+def _format_results(validation, testing):
+    val_loss, val_sample, val_subject = validation
+    test_loss, test_sample, test_subject = testing
+    return (
+        f'Sample-level results: \n'
+        f'Validation results --- Loss: {val_loss:.5f}, {_format_metrics(val_sample)}\n'
+        f'Test results --- Loss: {test_loss:.5f}, {_format_metrics(test_sample)}\n'
+        f'Subject-level results after majority voting: \n'
+        f'Validation results, {_format_metrics(val_subject)}\n'
+        f'Test results, {_format_metrics(test_subject)}'
+    )
 
 
 class Exp_Supervised(Exp_Basic):
     def __init__(self, args):
+        self._datasets = {}
         super().__init__(args)
+        self.swa_model = AveragedModel(self.model) if args.swa else None
 
-        self.swa_model = optim.swa_utils.AveragedModel(self.model)
-        self.swa = args.swa
-        self.global_subject_prototypes: ProtoDict = {}
-
-    def _build_model(self):
-        # model input depends on data
-        train_data, train_loader = self._get_data(flag='TRAIN')
-        # test_data, test_loader = self._get_data(flag="TEST")
-        self.args.seq_len = train_data.max_seq_len  # redefine seq_len
-        self.args.pred_len = 0
-        # self.args.enc_in = train_data.feature_df.shape[1]
-        # self.args.num_class = len(train_data.class_names)
-        self.args.enc_in = train_data.X.shape[2]  # redefine enc_in
-        self.args.num_class = len(np.unique(train_data.y[:, 0]))  # column 0 is the label
-        # model init
-        model = (
-            self.model_dict[self.args.model].Model(self.args).float()
-        )  # pass args to model
-        if self.args.use_multi_gpu and self.args.use_gpu:
-            model = nn.DataParallel(model, device_ids=self.args.device_ids)
-        return model
+    @property
+    def evaluation_model(self):
+        return self.swa_model if self.swa_model is not None else self.model
 
     def _get_data(self, flag):
-        random.seed(self.args.seed)
-        data_set, data_loader = data_provider(self.args, flag)
-        return data_set, data_loader
+        if flag not in self._datasets:
+            self._datasets[flag] = data_provider(self.args, flag)
+        return self._datasets[flag]
 
-    def _select_optimizer(self):
-        model_optim = optim.AdamW(self.model.parameters(), lr=self.args.learning_rate)
-        return model_optim
+    def _build_model(self):
+        start = monotonic()
+        print(f"Preparing subject splits (method={self.args.cross_val}, seed={self.args.seed})...", flush=True)
+        dataset, _ = self._get_data('TRAIN')
+        self.args.seq_len = dataset.max_seq_len
+        self.args.enc_in = dataset.enc_in
+        self.args.num_class = dataset.num_class
+        self.args.pred_len = 0
+        self._get_data('VAL')
+        self._get_data('TEST')
+        print(f"Subject splitting and window indexing complete for TRAIN, VAL and TEST "
+              f"({monotonic() - start:.2f} s).", flush=True)
+        print("\nSplit summary")
+        print(f"{'Split':<5}  {'Samples':>8}  {'Subjects':>8}")
+        for split in ('TRAIN', 'VAL', 'TEST'):
+            split_data, _ = self._datasets[split]
+            print(f"{split:<5}  {len(split_data):>8}  {split_data.num_subjects:>8}", flush=True)
+        return super()._build_model()
 
-    def _select_criterion(self):
-        criterion = nn.CrossEntropyLoss()
-        return criterion
+    def _forward(self, model, samples, padding_mask):
+        samples = samples.to(self.device, dtype=torch.float32, non_blocking=True)
+        padding_mask = padding_mask.to(self.device, dtype=torch.float32, non_blocking=True)
+        return model(samples, padding_mask, None, None)
 
+    @torch.no_grad()
     def vali(self, vali_data, vali_loader, criterion):
-        total_loss = []
-        preds = []
-        trues = []
-        ids = []
-        dataset_ids = []
-        if self.swa:
-            self.swa_model.eval()
-        else:
-            self.model.eval()
-        with torch.no_grad():
-            for i, (batch_x, label_id, padding_mask) in enumerate(vali_loader):
-                batch_x = batch_x.float().to(self.device)
-                padding_mask = padding_mask.float().to(self.device)
-                label = label_id[:, 0]
-                sub_id = label_id[:, 1]
-                dataset_id = label_id[:, 2]
-                label = label.to(self.device)
-                sub_id = sub_id.to(self.device)
-                dataset_id = dataset_id.to(self.device)
-
-                if self.swa:
-                    outputs = self.swa_model(batch_x, padding_mask, None, None)
-                else:
-                    outputs = self.model(batch_x, padding_mask, None, None)
-
-                pred = outputs.detach().cpu()
-                loss = criterion(pred, label.long().cpu())
-                total_loss.append(loss)
-
-                preds.append(outputs.detach())
-                trues.append(label)
-                ids.append(sub_id)
-                dataset_ids.append(dataset_id)
-
-        total_loss = np.average(total_loss)
-
-        preds = torch.cat(preds, 0)
-        trues = torch.cat(trues, 0)
-        ids = torch.cat(ids, 0)
-        dataset_ids = torch.cat(dataset_ids, 0)
-        probs = torch.nn.functional.softmax(
-            preds
-        )  # (total_samples, num_classes) est. prob. for each class and sample
-        trues_onehot = (
-            torch.nn.functional.one_hot(
-                trues.reshape(
-                    -1,
-                ).to(torch.long),
-                num_classes=self.args.num_class,
-            )
-            .float()
-            .cpu()
-            .numpy()
-        )
-        # print(trues_onehot.shape)
-        predictions = (
-            torch.argmax(probs, dim=1).cpu().numpy()
-        )  # (total_samples,) int class index for each sample
-        probs = probs.cpu().numpy()
-        trues = trues.flatten().cpu().numpy()
-        ids = ids.flatten().cpu().numpy()
-        dataset_ids = dataset_ids.flatten().cpu().numpy()
-
-        dataset_sample_results_list = []
-        dataset_subject_results_list = []
-        # calculate weighted metrics among datasets
+        model = self.evaluation_model
+        model.eval()
+        scores, labels = [], []
+        total_loss = 0.0
+        for samples, label_ids, padding_mask in vali_loader:
+            logits = self._forward(model, samples, padding_mask)
+            targets = label_ids[:, 0].to(self.device, dtype=torch.long, non_blocking=True)
+            total_loss += criterion(logits, targets).item() * len(targets)
+            scores.append(logits.softmax(dim=-1).cpu().numpy())
+            labels.append(label_ids.cpu().numpy())
+        if not scores:
+            raise ValueError('The evaluation split contains no EEG windows.')
+        probs = np.concatenate(scores)
+        true_labels, subject_ids, dataset_ids = np.concatenate(labels).T
+        predictions = probs.argmax(axis=1)
+        sample_metrics, subject_metrics = [], []
+        with_confusion = self.args.cross_val != 'loso'
         for dataset_id in np.unique(dataset_ids):
-            mask = dataset_ids == dataset_id  # mask for samples from the same dataset
+            mask = dataset_ids == dataset_id
+            pred, true = predictions[mask], true_labels[mask]
+            sample_metrics.append(classification_metrics(
+                pred, true, probs[mask], self.args.num_class, with_confusion, binary_positive=False))
+            subject_metrics.append(calculate_subject_level_metrics(
+                pred, true, subject_ids[mask], self.args.num_class, with_confusion))
+        return total_loss / len(predictions), average_dataset_metrics(sample_metrics), average_dataset_metrics(subject_metrics)
 
-            sample_metrics_dict = {
-                "Accuracy": accuracy_score(trues[mask], predictions[mask]),
-                # "Precision": precision_score(trues[mask], predictions[mask], average="macro"),
-                # "Recall": recall_score(trues[mask], predictions[mask], average="macro"),
-                # "F1": f1_score(trues[mask], predictions[mask], average="macro"),
-                # "AUROC": roc_auc_score(trues_onehot[mask], probs[mask], multi_class="ovr"),
-                # "AUPRC": average_precision_score(trues_onehot[mask], probs[mask], average="macro"),
-            }  # sample-level performance metrics
-            # Check how many unique classes are present in the true labels
-            unique_labels = np.unique(trues[mask])
-            if len(unique_labels) < 2:
-                # If there is only one class(e,g, leave-one-subject-out validation),
-                # sample-level precision, recall, F1, AUROC and AUPRC are meaningless
-                sample_metrics_dict["Precision"] = -1
-                sample_metrics_dict["Recall"] = -1
-                sample_metrics_dict["F1"] = -1
-                sample_metrics_dict["AUROC"] = -1
-                sample_metrics_dict["AUPRC"] = -1
-            else:
-                sample_metrics_dict["Precision"] = precision_score(trues[mask], predictions[mask], average="macro")
-                sample_metrics_dict["Recall"] = recall_score(trues[mask], predictions[mask], average="macro")
-                sample_metrics_dict["F1"] = f1_score(trues[mask], predictions[mask], average="macro")
-                sample_metrics_dict["AUROC"] = roc_auc_score(trues_onehot[mask], probs[mask], multi_class="ovr")
-                sample_metrics_dict["AUPRC"] = average_precision_score(trues_onehot[mask], probs[mask], average="macro")
-            dataset_sample_results_list.append(sample_metrics_dict)
+    def _train_epoch(self, loader, optimizer, criterion):
+        self.model.train()
+        total_loss = count = 0
+        for samples, label_ids, padding_mask in loader:
+            targets = label_ids[:, 0].to(self.device, dtype=torch.long, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            logits = self._forward(self.model, samples, padding_mask)
+            loss = criterion(logits, targets)
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=4.0)
+            optimizer.step()
+            total_loss += loss.detach().item() * len(targets)
+            count += len(targets)
+        if not count:
+            raise ValueError('No training batches. Check the available EEG windows and batch size.')
+        if self.swa_model is not None:
+            self.swa_model.update_parameters(self.model)
+        return total_loss / count
 
-            subject_metrics_dict = calculate_subject_level_metrics(
-                predictions[mask], trues[mask], ids[mask], self.args.num_class
-            )  # subject-level performance metrics, do voting for each subject
-            dataset_subject_results_list.append(subject_metrics_dict)
-
-        def get_average_metrics(metrics_list):
-            average_metrics = {key: 0 for key in metrics_list[0]}
-            for metrics in metrics_list:
-                for key, value in metrics.items():
-                    average_metrics[key] += value
-            for key in average_metrics:
-                average_metrics[key] /= len(metrics_list)
-            return average_metrics
-
-        average_sample_metrics = get_average_metrics(dataset_sample_results_list)
-        average_subject_metrics = get_average_metrics(dataset_subject_results_list)
-
-        if self.swa:
-            self.swa_model.train()
-        else:
-            self.model.train()
-        return total_loss, average_sample_metrics, average_subject_metrics
+    def _load_checkpoint(self, path):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        model = self.evaluation_model
+        state = torch.load(path, map_location=self.device, weights_only=True)
+        if state.keys() == model.state_dict().keys():
+            model.load_state_dict(state)
+            return
+        target = model
+        count = None
+        while state:
+            if isinstance(model, AveragedModel) and 'n_averaged' in state:
+                count = state.pop('n_averaged')
+            if not all(key.startswith('module.') for key in state):
+                break
+            consume_prefix_in_state_dict_if_present(state, 'module.')
+        if isinstance(model, AveragedModel):
+            if count is None or count.shape != model.n_averaged.shape:
+                raise RuntimeError(f"Invalid SWA checkpoint {path}: expected scalar n_averaged")
+            target = model.module
+        while isinstance(target, nn.DataParallel):
+            target = target.module
+        target.load_state_dict(state)
+        if count is not None:
+            model.n_averaged.copy_(count)
 
     def train(self, setting):
-        train_data, train_loader = self._get_data(flag="TRAIN")
-        vali_data, vali_loader = self._get_data(flag="VAL")
-        test_data, test_loader = self._get_data(flag="TEST")
-        print("Training data shape: ", train_data.X.shape)
-        print("Training label shape: ", train_data.y.shape)
-        print("Validation data shape: ", vali_data.X.shape)
-        print("Validation label shape: ", vali_data.y.shape)
-        print("Test data shape: ", test_data.X.shape)
-        print("Test label shape: ", test_data.y.shape)
-
-        path = (
-            "./checkpoints/"
-            + self.args.method
-            + "/"
-            + self.args.task_name
-            + "/"
-            + self.args.model
-            + "/"
-            + self.args.model_id
-            + "/"
-            + setting
-            + "/"
-        )
-        if not os.path.exists(path):
-            os.makedirs(path)
-
-        time_now = time.time()
-
-        train_steps = len(train_loader)
-        early_stopping = EarlyStopping(
-            patience=self.args.patience, verbose=True, delta=1e-5
-        )
-
-        model_optim = self._select_optimizer()
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(model_optim, T_max=self.args.train_epochs)
-        criterion = self._select_criterion()
-
-        for epoch in range(self.args.train_epochs):
-            iter_count = 0
-            train_loss = []
-
-            self.model.train()
-            epoch_time = time.time()
-
-            for i, (batch_x, label_id, padding_mask) in enumerate(train_loader):
-                iter_count += 1
-                model_optim.zero_grad()
-
-                batch_x = batch_x.float().to(self.device)
-                padding_mask = padding_mask.float().to(self.device)
-                label = label_id[:, 0]
-                ids = label_id[:, 1]
-                label = label.to(self.device)
-
-                outputs = self.model(batch_x, padding_mask, None, None)
-                loss = criterion(outputs, label.long())
-                train_loss.append(loss.item())
-
-                if (i + 1) % 100 == 0:
-                    print(
-                        "\titers: {0}, epoch: {1} | loss: {2:.7f}".format(
-                            i + 1, epoch + 1, loss.item()
-                        )
-                    )
-                    speed = (time.time() - time_now) / iter_count
-                    left_time = speed * (
-                        (self.args.train_epochs - epoch) * train_steps - i
-                    )
-                    print(
-                        "\tspeed: {:.4f}s/iter; left time: {:.4f}s".format(
-                            speed, left_time
-                        )
-                    )
-                    iter_count = 0
-                    time_now = time.time()
-
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=4.0)
-                model_optim.step()
-
-            self.swa_model.update_parameters(self.model)
-
-            print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
-            train_loss = np.average(train_loss)
-            vali_loss, sample_val_metrics_dict, subject_val_metrics_dict = self.vali(vali_data, vali_loader, criterion)
-            test_loss, sample_test_metrics_dict, subject_test_metrics_dict = self.vali(test_data, test_loader, criterion)
-
-            current_lr = scheduler.get_last_lr()[0]
-            print(
-                f"Epoch: {epoch + 1}, "
-                f"Steps: {train_steps}, | Train Loss: {train_loss:.5f} | Learning Rate: {current_lr:.5e}\n"
-                
-                f"Sample-level results: \n"
-                f"Validation results --- Loss: {vali_loss:.5f}, "
-                f"Accuracy: {sample_val_metrics_dict['Accuracy']:.5f}, "
-                f"Precision: {sample_val_metrics_dict['Precision']:.5f}, "
-                f"Recall: {sample_val_metrics_dict['Recall']:.5f}, "
-                f"F1: {sample_val_metrics_dict['F1']:.5f}, "
-                f"AUROC: {sample_val_metrics_dict['AUROC']:.5f}, "
-                f"AUPRC: {sample_val_metrics_dict['AUPRC']:.5f}\n"
-                f"Test results --- Loss: {test_loss:.5f}, "
-                f"Accuracy: {sample_test_metrics_dict['Accuracy']:.5f}, "
-                f"Precision: {sample_test_metrics_dict['Precision']:.5f}, "
-                f"Recall: {sample_test_metrics_dict['Recall']:.5f} "
-                f"F1: {sample_test_metrics_dict['F1']:.5f}, "
-                f"AUROC: {sample_test_metrics_dict['AUROC']:.5f}, "
-                f"AUPRC: {sample_test_metrics_dict['AUPRC']:.5f}\n"
-                
-                f"Subject-level results after majority voting: \n"
-                f"Validation results, "
-                f"Accuracy: {subject_val_metrics_dict['Accuracy']:.5f}, "
-                f"Precision: {subject_val_metrics_dict['Precision']:.5f}, "
-                f"Recall: {subject_val_metrics_dict['Recall']:.5f}, "
-                f"F1: {subject_val_metrics_dict['F1']:.5f}, "
-                f"AUROC: {subject_val_metrics_dict['AUROC']:.5f}, "
-                f"AUPRC: {subject_val_metrics_dict['AUPRC']:.5f}\n"
-                f"Test results, "
-                f"Accuracy: {subject_test_metrics_dict['Accuracy']:.5f}, "
-                f"Precision: {subject_test_metrics_dict['Precision']:.5f}, "
-                f"Recall: {subject_test_metrics_dict['Recall']:.5f} "
-                f"F1: {subject_test_metrics_dict['F1']:.5f}, "
-                f"AUROC: {subject_test_metrics_dict['AUROC']:.5f}, "
-                f"AUPRC: {subject_test_metrics_dict['AUPRC']:.5f}\n"
-            )
-            early_stopping(
-                -sample_val_metrics_dict["F1"],
-                self.swa_model if self.swa else self.model,
-                path,
-            )
-            if early_stopping.early_stop:
-                print("Early stopping")
-                break
+        _, train_loader = self._get_data('TRAIN')
+        val_data, val_loader = self._get_data('VAL')
+        test_data, test_loader = self._get_data('TEST')
+        checkpoint_dir = self._experiment_dir('checkpoints') / setting
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint = checkpoint_dir / 'checkpoint.pth'
+        epochs = self.args.train_epochs
+        if epochs < 1:
+            raise ValueError('train_epochs must be positive.')
+        optimizer = optim.AdamW(self.model.parameters(), lr=self.args.learning_rate)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        criterion = nn.CrossEntropyLoss()
+        # LOSO uses the final epoch; its held-out labels never select weights.
+        stopper = None if self.args.cross_val == 'loso' else EarlyStopping(
+            patience=self.args.patience, verbose=True, delta=1e-5)
+        for epoch in range(1, epochs + 1):
+            start = monotonic()
+            loss = self._train_epoch(train_loader, optimizer, criterion)
+            print(f'Epoch: {epoch} cost time: {monotonic() - start}')
+            validation = self.vali(val_data, val_loader, criterion)
+            testing = self.vali(test_data, test_loader, criterion)
+            print(f'Epoch: {epoch}, Steps: {len(train_loader)}, | Train Loss: {loss:.5f} | '
+                  f'Learning Rate: {scheduler.get_last_lr()[0]:.5e}')
+            print(_format_results(validation, testing), end='\n\n')
+            if stopper is not None:
+                stopper(-validation[1]['F1'], self.evaluation_model, str(checkpoint_dir))
+                if stopper.early_stop:
+                    print('Early stopping')
+                    break
             scheduler.step()
-
-        best_model_path = path + "checkpoint.pth"
-        """# for swa model, to best leverage the functionality of stochastic weight average,
-        # we take the last model as the final model,
-        # which is the model after args.patience epochs (early stop counting) of best model on validation set"""
-        if self.swa:
-            """try:
-                print("Saving the last model to leverage the functionality of stochastic weight average")
-                torch.save(self.swa_model.state_dict(), best_model_path)
-            except Exception as e:
-                print(f"Error saving model: {e}")"""
-            self.swa_model.load_state_dict(torch.load(best_model_path))
-        # for normal model, we simply take the best model on validation set
+        if stopper is None:
+            torch.save(self.evaluation_model.state_dict(), checkpoint)
         else:
-            self.model.load_state_dict(torch.load(best_model_path))
-
-        return self.model
+            self._load_checkpoint(checkpoint)
+        return self.evaluation_model
 
     def test(self, setting, test=0):
-        vali_data, vali_loader = self._get_data(flag="VAL")
-        test_data, test_loader = self._get_data(flag="TEST")
         if test:
-            print("loading model")
-            path = (
-                "./checkpoints/"
-                + self.args.method
-                + "/"
-                + self.args.task_name
-                + "/"
-                + self.args.model
-                + "/"
-                + self.args.model_id
-                + "/"
-                + setting
-                + "/"
-            )
-            model_path = path + "checkpoint.pth"
-            if not os.path.exists(model_path):
-                raise Exception("No model found at %s" % model_path)
-            if self.swa:
-                self.swa_model.load_state_dict(torch.load(model_path))
-            else:
-                self.model.load_state_dict(torch.load(model_path))
-            print(f"Loading model successful at {model_path}, start to test")
-
-        total_params = sum(p.numel() for p in self.model.parameters())
-        criterion = self._select_criterion()
-        vali_loss, sample_val_metrics_dict, subject_val_metrics_dict = self.vali(vali_data, vali_loader, criterion)
-        test_loss, sample_test_metrics_dict, subject_test_metrics_dict = self.vali(test_data, test_loader, criterion)
-
-        # result save
-        folder_path = (
-            "./results/"
-            + self.args.method
-            + "/"
-            + self.args.task_name
-            + "/"
-            + self.args.model
-            + "/"
-            + self.args.model_id
-            + "/"
-        )
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
-
-        print(
-            f"Sample-level results: \n"
-            f"Validation results --- Loss: {vali_loss:.5f}, "
-            f"Accuracy: {sample_val_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {sample_val_metrics_dict['Precision']:.5f}, "
-            f"Recall: {sample_val_metrics_dict['Recall']:.5f}, "
-            f"F1: {sample_val_metrics_dict['F1']:.5f}, "
-            f"AUROC: {sample_val_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {sample_val_metrics_dict['AUPRC']:.5f}\n"
-            f"Test results --- Loss: {test_loss:.5f}, "
-            f"Accuracy: {sample_test_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {sample_test_metrics_dict['Precision']:.5f}, "
-            f"Recall: {sample_test_metrics_dict['Recall']:.5f} "
-            f"F1: {sample_test_metrics_dict['F1']:.5f}, "
-            f"AUROC: {sample_test_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {sample_test_metrics_dict['AUPRC']:.5f}\n"
-
-            f"Subject-level results after majority voting: \n"
-            f"Validation results, "
-            f"Accuracy: {subject_val_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {subject_val_metrics_dict['Precision']:.5f}, "
-            f"Recall: {subject_val_metrics_dict['Recall']:.5f}, "
-            f"F1: {subject_val_metrics_dict['F1']:.5f}, "
-            f"AUROC: {subject_val_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {subject_val_metrics_dict['AUPRC']:.5f}\n"
-            f"Test results, "
-            f"Accuracy: {subject_test_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {subject_test_metrics_dict['Precision']:.5f}, "
-            f"Recall: {subject_test_metrics_dict['Recall']:.5f} "
-            f"F1: {subject_test_metrics_dict['F1']:.5f}, "
-            f"AUROC: {subject_test_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {subject_test_metrics_dict['AUPRC']:.5f}\n"
-        )
-        file_name = "results.txt"
-        file_path = os.path.join(folder_path, file_name)
-        f = open(file_path, "a")
-        f.write("Model Setting: " + setting + "  \n")
-        f.write(
-            f"Sample-level results: \n"
-            f"Validation results --- Loss: {vali_loss:.5f}, "
-            f"Accuracy: {sample_val_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {sample_val_metrics_dict['Precision']:.5f}, "
-            f"Recall: {sample_val_metrics_dict['Recall']:.5f}, "
-            f"F1: {sample_val_metrics_dict['F1']:.5f}, "
-            f"AUROC: {sample_val_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {sample_val_metrics_dict['AUPRC']:.5f}\n"
-            f"Test results --- Loss: {test_loss:.5f}, "
-            f"Accuracy: {sample_test_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {sample_test_metrics_dict['Precision']:.5f}, "
-            f"Recall: {sample_test_metrics_dict['Recall']:.5f} "
-            f"F1: {sample_test_metrics_dict['F1']:.5f}, "
-            f"AUROC: {sample_test_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {sample_test_metrics_dict['AUPRC']:.5f}\n"
-
-            f"Subject-level results after majority voting: \n"
-            f"Validation results, "
-            f"Accuracy: {subject_val_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {subject_val_metrics_dict['Precision']:.5f}, "
-            f"Recall: {subject_val_metrics_dict['Recall']:.5f}, "
-            f"F1: {subject_val_metrics_dict['F1']:.5f}, "
-            f"AUROC: {subject_val_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {subject_val_metrics_dict['AUPRC']:.5f}\n"
-            f"Test results, "
-            f"Accuracy: {subject_test_metrics_dict['Accuracy']:.5f}, "
-            f"Precision: {subject_test_metrics_dict['Precision']:.5f}, "
-            f"Recall: {subject_test_metrics_dict['Recall']:.5f} "
-            f"F1: {subject_test_metrics_dict['F1']:.5f}, "
-            f"AUROC: {subject_test_metrics_dict['AUROC']:.5f}, "
-            f"AUPRC: {subject_test_metrics_dict['AUPRC']:.5f}\n"
-        )
-        f.write("\n")
-        f.close()
-
-        return (sample_val_metrics_dict, subject_val_metrics_dict,
-                sample_test_metrics_dict, subject_test_metrics_dict,
-                total_params)
+            self._load_checkpoint(self._experiment_dir('checkpoints') / setting / 'checkpoint.pth')
+        criterion = nn.CrossEntropyLoss()
+        validation = self.vali(*self._get_data('VAL'), criterion)
+        testing = self.vali(*self._get_data('TEST'), criterion)
+        report = f'Model Setting: {setting}\n{_format_results(validation, testing)}'
+        result_dir = self._experiment_dir('results')
+        result_dir.mkdir(parents=True, exist_ok=True)
+        with (result_dir / 'results.txt').open('a', encoding='utf-8') as stream:
+            stream.write(report + '\n\n')
+        print(report)
+        params = sum(p.numel() for p in self.model.parameters())
+        return validation[1], validation[2], testing[1], testing[2], params

@@ -1,146 +1,98 @@
-# ADformer: A Multi-Granularity Spatial-Temporal Transformer for EEG-Based Alzheimer Detection
+# ADformer: A Multi-Granularity Spatial-Temporal Transformer for EEG-Based Alzheimer Detection (IEEE Journal of Biomedical and Health Informatics)
 
-#### Authors: 
-#### [Yihe Wang](https://scholar.google.com/citations?user=1JRRcVkAAAAJ&hl=en), [Nadia Mammone](https://scholar.google.com/citations?user=JChtCEMAAAAJ&hl=it), [Darina Petrovsky](https://scholars.duke.edu/person/darina.petrovsky),
-####  [Alexandros T. Tzallas](https://scholar.google.com/citations?user=Jrpqo_QAAAAJ&hl=en), [Francesco C. Morabito](https://scholar.google.com/citations?user=CRNR5KQAAAAJ&hl=en), [Xiang Zhang](http://xiangzhang.info/)(xiang.zhang@charlotte.edu)
+Authors: [Yihe Wang](https://scholar.google.com/citations?user=1JRRcVkAAAAJ&hl=en), [Nadia Mammone](https://scholar.google.com/citations?user=JChtCEMAAAAJ&hl=it), [Darina Petrovsky](https://scholars.duke.edu/person/darina.petrovsky), [Alexandros T. Tzallas](https://scholar.google.com/citations?user=Jrpqo_QAAAAJ&hl=en), [Francesco C. Morabito](https://scholar.google.com/citations?user=CRNR5KQAAAAJ&hl=en), and [Xiang Zhang](https://xiangzhang.info/)
 
-#### ADformer Paper: [Preprint](https://arxiv.org/abs/2409.00032v2)
-
+Paper link: [Preprint](https://arxiv.org/abs/2409.00032), Official
 
 ## Overview of ADformer
 
-This repository contains the description of 4 datasets and the code of the ADformer method for the paper 
-*ADformer: A Multi-Granularity Spatial-Temporal Transformer for EEG-Based Alzheimer Detection*. 
-In this paper, we propose a novel multi-granularity spatial–temporal transformer 
-designed to capture both temporal and spatial features from raw EEG signals, enabling effective end-to-end representation learning. 
-Our model introduces multi-granularity embedding strategies across both spatial and temporal dimensions, 
-leveraging a two-stage intra–inter granularity self-attention mechanism 
-to learn both local patterns within each granularity and global dependencies across granularities. 
-We evaluate ADformer on 4 large-scale datasets comprising a total of 1,713 subjects, 
-representing one of the largest corpora for EEG-based AD detection to date, 
-under a cross-validated, *subject-independent* setting. 
-Experimental results demonstrate that ADformer consistently outperforms existing methods, 
-achieving subject-level F1 scores of 92.82%, 89.83%, 67.99%, and 83.98% on the 4 datasets, respectively, 
-in distinguishing AD from healthy control (HC) subjects.
-
-
-## Details of ADformer
-![Details of ADformer Method](figs/ADformer_details.png)
-
-**a)** Workflow. 
-**b)** For the $i$-th patch length $L_i$ denoting granularity $i$ and input sample $x_{\text{in}}$, 
-we apply data augmentation to generate the augmented view $x_{\text{in}}^{(i)}$ 
-and segment this view into cross-channel non-overlapping patches $x_{\text{p}}^{(i)}$. 
-These patches are mapped into latent space and are combined with granularity and positional embeddings 
-to produce the final patch embedding $x^{(i)}$. 
-**c)** For the $j$-th scaled channel number $F_j$ denoting granularity $j$ and input sample $x_{\text{in}}$, 
-we apply data augmentation to generate the augmented view $x_{\text{in}}^{(j)}$. 
-The channel-wise positional embedding is added to the transposed augmented input 
-$(x_{\text{in}}^{(j)})^{\mathsf{T}}$ to get $x_{\text{trans}}$ 
-and a linear projection is applied to scale up the channel number. 
-Finally, the entire series of channels is mapped into latent space and combined with the granularity embedding 
-to produce the final channel embedding $x^{(j)}$. 
-**d)** and **e)** We compute intra-granularity self-attention, 
-which captures features within individual granularities, and inter-granularity self-attention, 
-allowing for the exchange and learning of information across different granularities. 
-A router mechanism is employed during inter-granularity self-attention to reduce time and space complexity.
+ADformer is a Transformer-based end-to-end EEG classification model that learns multi-granularity spatial-temporal representations for Alzheimer's disease detection.
+![ADformer architecture](figs/ADformer_structure.jpg)
+a) ADformer architecture. ADformer processes each EEG window through parallel temporal and spatial branches and combines their outputs to predict the class label.
+b) Cross-channel patch embedding. For each patch length, the temporal branch divides an augmented EEG window into non-overlapping patches. 
+Each patch spans all electrodes and captures their activity over the same time interval. 
+The branch projects each patch into a token and adds embeddings that encode its position in the window and its temporal scale.
+c) Whole-series channel embedding. At each spatial scale, the spatial branch adds channel embeddings to an augmented EEG window to identify the electrodes. 
+A linear projection mixes the electrode signals into a scale-specific number of pseudo-channels. 
+The branch embeds the full time course of each pseudo-channel as a single token and adds an embedding that identifies its spatial scale.
+d–e) Temporal and spatial self-attention. Within each scale, self-attention learns relationships among temporal patches in panel d and among pseudo-channels in panel e. 
+One router token summarizes each scale. 
+Within each branch, only the routers attend to one another across scales, which reduces computation and memory use.
 
 
 ## Datasets
+![Processed dataset statistics](figs/processed_datasets.png)
 
-### a) Raw Data Selection
-We select 4 large-scale AD datasets by reviewing EEG-based AD detection papers published between 2018 and 2024.
-They are
-[ADFTD-RS](https://openneuro.org/datasets/ds004504/versions/1.0.8),
-[ADFTD-PS](https://openneuro.org/datasets/ds006036/versions/1.0.5),
-CNBPM,
-[P-ADIC](https://datadryad.org/dataset/doi:10.5061/dryad.8gtht76pw), and
-[CAUEEG](https://github.com/ipis-mjkim/caueeg-dataset). 
-Note that ADFTD-RS and ADFTD-PS are two subsets of the same dataset ADFTD, 
-where RS and PS denote resting-state and photic stimulation EEG data, respectively.
-We combine these two subsets into one dataset, referred to as ADFTD in the paper.
-The CNBPM dataset is the private dataset used in the classical [paper](https://www.sciencedirect.com/science/article/abs/pii/S0925231218311524) in EEG-based AD detection.
-The CAUEEG dataset requires access to be requested from the authors.
+The CAUEEG count of 1,187 refers to EEG recordings. Some participants contribute more than one recording.
 
-### b) Data Preprocessing
-**1) Frequency Filtering.** We apply frequency filtering to each sample, ranging from 0.5Hz to 45Hz, to remove frequency bands that do not correspond to brain activities.
-**2) Re-referncing.** We re-reference the EEG signals to the common average reference (CAR) or  the linked ear reference, depending on the original reference used in each dataset.
-**3) Artifacts Removal.** We perform artifact removal using the [MNE-ICALabel](https://mne.tools/mne-icalabel/) package, which utilizes Independent Component Analysis (ICA) to identify and eliminate artifacts such as eye blinks, muscle movements, and heartbeats from the EEG signals
-**4) Frequency Alignment.** In addition to channel alignment, we resample all datasets to a uniform sampling frequency of 128Hz, which is commonly used and preserves the key frequency bands (delta δ, theta θ, alpha α, beta β, gamma γ), while also reducing noise.
-**5) Sample Segmentation.** For deep learning training, we segment the EEG trials within each subject into 1-second half-overlapping samples, which results in 128 timestamps per sample, as the sampling frequency is aligned to 128Hz.
-**6) Standard Normalization.** After frequency filtering, we perform standard normalization on each sample, applied individually to each channel, to ensure that the data is centered and scaled consistently.
+- **ADFTD** — [Resting state (RS), v1.0.9](https://openneuro.org/datasets/ds004504/versions/1.0.9) and [photic stimulation (PS), v1.1.0](https://openneuro.org/datasets/ds006036/versions/1.1.0)
+- **CNBPM** — Private dataset. Contact the authors of the [cohort paper](https://doi.org/10.1016/j.neucom.2018.09.071).
+- **P-ADIC** — [Download from Dryad](https://doi.org/10.5061/dryad.8gtht76pw)
+- **CAUEEG** — [Request access](https://github.com/ipis-mjkim/caueeg-dataset#dataset-access)
 
-The 1)-4) steps are performed on subject/trial level, while the 6) steps are performed on sample level after sample segmentation step 5).
-Some datasets have already been preprocessed by the original authors, 
-such as manual artifacts rejection or re-referencing, so we skip the corresponding steps for those datasets.
-Preprocessing files for each dataset are provided in `data_preprocess/` folder. Step 5) `load_data_by_ids` and 6) `normalize_batch_ts` is performed in the `data_provider/uea.py` file.
+> **ADFTD subject IDs.** The paper pairs RS v1.0.9 with PS v1.1.0. Earlier PS releases use IDs that do not consistently match the RS IDs. If you merged an older release by subject ID, recordings from the same person can appear in both training and testing and cause potential information leakage.
 
+### Preparing the data
 
-### c) Processed data
-![Statistics of Processed Datasets](figs/processed_datasets.png)
-1) **Datasets Statistics.** The four datasets comprise a total of **1,713** subjects, **2,595,150** 1-s samples.
-Download the raw data from the links above in Data Selection and run notebooks in the folder `data_preprocessing/` for each raw dataset to get the processed dataset.
+Use the [preprocessing notebooks](data_preprocessing/) for each dataset or download the available [processed data](https://drive.google.com/drive/folders/18gOTJdmtQK4tQ1GcsB-adgpodC8k6P5I?usp=sharing). Obtain CNBPM and CAUEEG through their respective providers. For merged ADFTD, keep both the original EEG and the cleaned derivatives. The notebook finds overlap in the original RS and PS signals, uses the retained-sample masks to identify shared time points in the derivatives, and trims 10 seconds from each end of the merged recording.
 
-2) **Datasets Folder Paths.** 
-The folder for processed datasets has two directories: `Feature/` and `Label/`. 
-The folder `Feature/` contains files named in the format `feature_ID.npy` files for all the subjects, where ID is the patient ID. 
-Each`feature_ID.npy` file contains recordings belonging to the same subject and stacked into a 2-D array with shape [T, C], T denotes the total timestamps for a subject, and C denotes the number of channels. 
-Notice that different subjects may have different numbers of recording length.
-The folder `Label/` has a file named `label.npy`. This label file is a 2-D array with shape [N-subject, 2], where N-subject denotes the number of subjects. The first column is the subject's label(e.g., healthy or AD), and the second column is the subject ID, ranging from 1 to N-subject.
-The processed data should be put into `dataset/128Hz/DATA_NAME/` so that each subject file can be located by `dataset/128Hz/DATA_NAME/Feature/feature_ID.npy`, and the label file can be located by `dataset/128Hz/DATA_NAME/Label/label.npy`.  
+Place the processed files under `dataset/128Hz/<DATASET>/`. For example, the ADFTD loader expects:
 
-3) **Processed Datasets Download link.** The processed datasets can be manually downloaded at the following link: 
-https://drive.google.com/drive/folders/18gOTJdmtQK4tQ1GcsB-adgpodC8k6P5I?usp=sharing.
-Since CNBPM and CAUEEG are private or need permission to get access first, we do not provide the processed version of dataset in the folder. 
-Users need to request permission to download the raw data on the CAUEEG official github link and preprocess it with the jupyter notebook we provided.
+```text
+dataset/128Hz/ADFTD/Feature/feature_01.npy
+dataset/128Hz/ADFTD/Label/label.npy
+```
 
+Each feature file stores one continuous recording as a `(time, channels)` array. Each row of `label.npy` contains `[class_label, subject_id]`. The loader cuts the recordings into windows and applies channel-wise z-score normalization. By default, a window contains 128 time points (1 second) with 50% overlap. Change `--segment_length` or `--overlapping` to try another setting with the same files.
 
+## Requirements
 
-## Requirements  
-  
-The recommended requirements are specified as follows:  
-* einops==0.4.0
-* matplotlib==3.7.0
-* numpy==1.23.5
-* pandas==1.5.3
-* patool==1.12
-* reformer-pytorch==1.4.4
-* scikit-learn==1.2.2
-* scipy==1.10.1
-* sktime==0.16.1
-* sympy==1.11.1
-* torch~=2.0.0
-* tqdm==4.64.1
-* natsort~=8.4.0
-* mne==1.9.0
-* mne-icalabel==0.7.0
-* h5py==3.13.0
-* pyedflib==0.1.40
+We use Python 3.8 and PyTorch 2.0.0 with CUDA 11.8 in the paper. Install the dependencies from the repository root:
 
-The dependencies can be installed by:  
-```bash  
+```bash
 pip install -r requirements.txt
 ```
 
-
+The BIOT baseline also uses `linear-attention-transformer` and the [official BIOT weights](https://github.com/ycq091044/BIOT). Its checkpoint path is `checkpoints/BIOT/pretrain_biot/BIOT/EEG-six-datasets-18-channels.ckpt`.
 
 ## Run Experiments
-Before running, make sure you have all the processed datasets put under `dataset/`. 
-You can see the scripts in `scripts/` as a reference. 
-You could also run all the experiments by putting scripts line by line the `meta_run_adformer.sh` file.
-The gpu device ids can be specified by setting command line `--devices` (e,g, `--devices 0,1,2,3`). 
-You also need to change the visible gpu devices in script file by setting `export CUDA_VISIBLE_DEVICES` (e,g, `export CUDA_VISIBLE_DEVICES=0,1,2,3`). 
-The gpus specified by commend line should be a subset of visible gpus.
 
+### Run one experiment
 
-Given the parser argument `--method`,`--task_name`, `--model`, and `--model_id` in `run.py`, 
-the saved model can be found in`checkpoints/method/task_name/model/model_id/`; 
-and the results can be found in  `results/method/task_name/model/model_id/`. 
-You can modify the parameters by changing the command line. 
-The meaning and explanation of each parameter in command line can be found in `run.py` file.
+From the repository root, run ADformer on ADFTD for AD vs. HC with:
 
+```bash
+python -u run.py --method ADformer --task_name supervised --model ADformer --is_training 1 \
+  --model_id S-ADFTD-ADHC --data MultiDatasets --root_path ./dataset/128Hz/ \
+  --training_datasets ADFTD --testing_datasets ADFTD --classify_choice ad_vs_hc \
+  --segment_length 128 --overlapping 0.5 --patch_len_list 2 --up_dim_list 19,19,19,19 \
+  --e_layers 6 --n_heads 8 --d_model 128 --d_ff 256 --batch_size 512 \
+  --learning_rate 0.0001 --train_epochs 200 --patience 15 --swa --itr 5 --devices 0
+```
 
-## Acknowledgement
+The paper uses five 60/20/20 train/validation/test splits grouped by subject ID. The example runs seeds 41–45 and selects the checkpoint with the highest validation sample-level F1 in each run. For a single run, use `--itr 1`. To train on physical GPUs 2 and 3, prefix the command with `CUDA_VISIBLE_DEVICES=2,3` and set `--devices 0,1` in the command.
 
-We want to thank the authors of the EEG datasets used in this paper for generously sharing their data. 
-Their efforts and contributions have been invaluable in advancing the field of EEG and EEG-based Alzheimer’s Disease detection.
+### Run the paper’s tasks
+
+The first two scripts below each run ADFTD, CNBPM, P-ADIC, and CAUEEG in sequence. The third uses the separately prepared `dataset/128Hz/CAUEEG-Dementia/` folder. To run just one dataset, copy its command from the relevant script.
+
+```bash
+# AD vs. HC (dementia vs. HC on CAUEEG)
+bash scripts/ADformer/supervised/ADformer/AD-VS-HC/S-1.sh
+
+# Multi-class classification using all diagnostic groups in each dataset
+bash scripts/ADformer/supervised/ADformer/Multi-Class/S-1.sh
+
+# HC vs. AD vs. vascular dementia on CAUEEG
+bash scripts/ADformer/supervised/ADformer/HC-AD-VD/S-1.sh
+```
+
+Use [meta_run_baselines_adhc_multi.sh](meta_run_baselines_adhc_multi.sh) for the baseline comparisons, [meta_run_ablation.sh](meta_run_ablation.sh) for the attention and branch ablations, and [meta_run_additional.sh](meta_run_additional.sh) for the parameter studies. [meta_run_adformer.sh](meta_run_adformer.sh) groups several ADformer classification runs, including AD vs. non-AD and HC vs. abnormal.
+
+### Find checkpoints and results
+
+Each seed saves its model under `checkpoints/<method>/<task_name>/<model>/<model_id>/<setting>/checkpoint.pth`. Sample- and subject-level validation and test metrics are written to `results/<method>/<task_name>/<model>/<model_id>/results.txt`, followed by the mean and standard deviation across runs. For the ADFTD example, open `results/ADformer/supervised/ADformer/S-ADFTD-ADHC/results.txt`.
+
+## Acknowledgements
+
+We thank the ADFTD, CNBPM, P-ADIC, and CAUEEG teams for collecting the EEG recordings used in this study and making them available to researchers. We also thank the baseline authors for sharing their implementations and the BIOT team for releasing its pretrained EEG weights.

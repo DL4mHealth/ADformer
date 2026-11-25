@@ -1,8 +1,5 @@
-import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from layers.Conv_Blocks import TemporalSpatialConv
-import numpy as np
 
 
 class Model(nn.Module):
@@ -17,7 +14,7 @@ class Model(nn.Module):
 
         # Decoder
         if self.task_name == 'supervised':
-            self.projection = nn.Linear(configs.seq_len, configs.num_class)
+            self.projection = nn.Linear(self.encoder.output_features, configs.num_class)
 
     def supervised(self, x_enc, x_mark_enc):  # (batch_size, timestamps, enc_in)
         # conv encoder
