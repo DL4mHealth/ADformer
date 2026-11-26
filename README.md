@@ -1,11 +1,18 @@
-# ADformer: A Multi-Granularity Spatial-Temporal Transformer for EEG-Based Alzheimer Detection (IEEE Journal of Biomedical and Health Informatics)
+<div align="center">
 
-Authors: [Yihe Wang](https://scholar.google.com/citations?user=1JRRcVkAAAAJ&hl=en), [Nadia Mammone](https://scholar.google.com/citations?user=JChtCEMAAAAJ&hl=it), [Darina Petrovsky](https://scholars.duke.edu/person/darina.petrovsky), [Alexandros T. Tzallas](https://scholar.google.com/citations?user=Jrpqo_QAAAAJ&hl=en), [Francesco C. Morabito](https://scholar.google.com/citations?user=CRNR5KQAAAAJ&hl=en), and [Xiang Zhang](https://xiangzhang.info/)
+# ADformer: A Multi-Granularity Spatial-Temporal Transformer for EEG-Based Alzheimer Detection (IEEE Journal of Biomedical and Health Informatics 2026)
 
-Paper link: [Preprint](https://arxiv.org/abs/2409.00032), Official
+[![arXiv](https://img.shields.io/badge/arXiv-2409.00032-B31B1B)](https://arxiv.org/abs/2409.00032)
+[![IEEE JBHI](https://img.shields.io/badge/Paper-IEEE%20JBHI-00629B)](https://doi.org/10.1109/JBHI.2026.3757614)
+[![Datasets](https://img.shields.io/badge/Google%20Drive-Datasets-2E7D32)](https://drive.google.com/drive/folders/18gOTJdmtQK4tQ1GcsB-adgpodC8k6P5I?usp=sharing)
+[![GitHub stars](https://img.shields.io/github/stars/DL4mHealth/ADformer)](https://github.com/DL4mHealth/ADformer/stargazers)
 
-## Overview of ADformer
+#### [Yihe Wang](https://scholar.google.com/citations?user=1JRRcVkAAAAJ&hl=en), [Nadia Mammone](https://scholar.google.com/citations?user=JChtCEMAAAAJ&hl=it), [Darina Petrovsky](https://scholars.duke.edu/person/darina.petrovsky), [Alexandros T. Tzallas](https://scholar.google.com/citations?user=Jrpqo_QAAAAJ&hl=en), [Francesco C. Morabito](https://scholar.google.com/citations?user=CRNR5KQAAAAJ&hl=en), [Xiang Zhang](https://xiangzhang.info/)
 
+</div>
+
+
+## Overview
 ADformer is a Transformer-based end-to-end EEG classification model that learns multi-granularity spatial-temporal representations for Alzheimer's disease detection.
 ![ADformer architecture](figs/ADformer_structure.jpg)
 a) ADformer architecture. ADformer processes each EEG window through parallel temporal and spatial branches and combines their outputs to predict the class label.
