@@ -100,6 +100,22 @@ Use [meta_run_baselines_adhc_multi.sh](meta_run_baselines_adhc_multi.sh) for the
 
 Each seed saves its model under `checkpoints/<method>/<task_name>/<model>/<model_id>/<setting>/checkpoint.pth`. Sample- and subject-level validation and test metrics are written to `results/<method>/<task_name>/<model>/<model_id>/results.txt`, followed by the mean and standard deviation across runs. For the ADFTD example, open `results/ADformer/supervised/ADformer/S-ADFTD-ADHC/results.txt`.
 
+
+## Citation
+
+If you find this repo useful, please star our project and cite our paper.
+
+```
+@article{wang2026adformer,
+  title={ADformer: A multi-granularity spatial-temporal transformer for EEG-based Alzheimer detection},
+  author={Wang, Yihe and Mammone, Nadia and Petrovsky, Darina and Tzallas, Alexandros T and Morabito, Francesco C and Zhang, Xiang},
+  journal={IEEE Journal of Biomedical and Health Informatics},
+  year={2026},
+  publisher={IEEE}
+}
+```
+
+
 ## Acknowledgements
 
 We thank the ADFTD, CNBPM, P-ADIC, and CAUEEG teams for collecting the EEG recordings used in this study and making them available to researchers. We also thank the baseline authors for sharing their implementations and the BIOT team for releasing its pretrained EEG weights.
